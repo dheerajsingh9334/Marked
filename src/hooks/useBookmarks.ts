@@ -4,13 +4,13 @@ import { useState, useEffect, useCallback, useRef } from "react";
 import { createClient } from "@/lib/supabase/client";
 import type { Bookmark, BookmarkInsert } from "@/types/bookmark";
 
-const supabase = createClient();
+let supabase: ReturnType<typeof createClient>;
+if (typeof window !== "undefined") {
+  supabase = createClient();
+}
+
 const broadcastChannel =
   typeof window !== "undefined" ? new BroadcastChannel("bookmarks-sync") : null;
-
-// Track IDs that THIS tab has already handled optimistically
-// so Realtime / BroadcastChannel don't duplicate them.
-const handledIds = new Set<string>();
 
 export function useBookmarks(userId: string | undefined) {
   const [bookmarks, setBookmarks] = useState<Bookmark[]>([]);
@@ -18,6 +18,9 @@ export function useBookmarks(userId: string | undefined) {
   const [error, setError] = useState<string | null>(null);
   const bookmarksRef = useRef(bookmarks);
   bookmarksRef.current = bookmarks;
+
+  // Track IDs mutated by THIS tab so Realtime skips them
+  const ownMutations = useRef(new Set<string>());
 
   const fetchBookmarks = useCallback(async () => {
     if (!userId) return;
@@ -29,7 +32,7 @@ export function useBookmarks(userId: string | undefined) {
         .order("created_at", { ascending: false });
 
       if (fetchError) throw fetchError;
-      handledIds.clear();
+      ownMutations.current.clear();
       setBookmarks((data as Bookmark[]) ?? []);
     } catch (err: any) {
       setError(err.message);
@@ -60,7 +63,7 @@ export function useBookmarks(userId: string | undefined) {
     return () => broadcastChannel.removeEventListener("message", handleMessage);
   }, []);
 
-  // Supabase Realtime — skip events this tab already handled
+  // Supabase Realtime — only apply events NOT caused by this tab
   useEffect(() => {
     if (!userId) return;
 
@@ -72,29 +75,23 @@ export function useBookmarks(userId: string | undefined) {
         (payload) => {
           const newBookmark = payload.new as Bookmark;
           if (newBookmark.user_id !== userId) return;
-          // Skip if this tab already added it optimistically
-          if (handledIds.has(newBookmark.id)) {
-            handledIds.delete(newBookmark.id);
-            return;
-          }
+          // If this tab caused the insert, skip it
+          if (ownMutations.current.delete(newBookmark.id)) return;
           setBookmarks((prev) => {
             if (prev.some((b) => b.id === newBookmark.id)) return prev;
             return [newBookmark, ...prev];
           });
-        },
+        }
       )
       .on(
         "postgres_changes",
         { event: "DELETE", schema: "public", table: "bookmarks" },
         (payload) => {
           const deletedId = (payload.old as { id: string }).id;
-          // Skip if this tab already removed it optimistically
-          if (handledIds.has(deletedId)) {
-            handledIds.delete(deletedId);
-            return;
-          }
+          // If this tab caused the delete, skip it
+          if (ownMutations.current.delete(deletedId)) return;
           setBookmarks((prev) => prev.filter((b) => b.id !== deletedId));
-        },
+        }
       )
       .subscribe();
 
@@ -108,7 +105,7 @@ export function useBookmarks(userId: string | undefined) {
 
     const normalizedUrl = bookmark.url.toLowerCase().replace(/\/+$/, "");
     const isDuplicate = bookmarksRef.current.some(
-      (b) => b.url.toLowerCase().replace(/\/+$/, "") === normalizedUrl,
+      (b) => b.url.toLowerCase().replace(/\/+$/, "") === normalizedUrl
     );
     if (isDuplicate) {
       throw new Error("This URL has already been saved.");
@@ -124,14 +121,17 @@ export function useBookmarks(userId: string | undefined) {
 
     if (data) {
       const bk = data as Bookmark;
-      handledIds.add(bk.id); // mark so Realtime skips it
-      setBookmarks((prev) => [bk, ...prev]);
+      ownMutations.current.add(bk.id);
+      setBookmarks((prev) => {
+        if (prev.some((b) => b.id === bk.id)) return prev;
+        return [bk, ...prev];
+      });
       broadcastChannel?.postMessage({ type: "ADD", bookmark: bk });
     }
   };
 
   const deleteBookmark = async (id: string) => {
-    handledIds.add(id); // mark so Realtime skips it
+    ownMutations.current.add(id);
     setBookmarks((prev) => prev.filter((b) => b.id !== id));
 
     const { error: deleteError } = await supabase
@@ -140,7 +140,7 @@ export function useBookmarks(userId: string | undefined) {
       .eq("id", id);
 
     if (deleteError) {
-      handledIds.delete(id);
+      ownMutations.current.delete(id);
       await fetchBookmarks();
       throw deleteError;
     }
