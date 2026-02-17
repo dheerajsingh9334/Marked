@@ -78,7 +78,7 @@ export function AuthScreen({ onSignIn, loading }: AuthScreenProps) {
         >
           <div className="mb-6 flex items-center justify-center gap-2 text-xs text-muted-foreground">
             <Zap className="h-3 w-3 text-primary" />
-            <span>Realtime sync across all devices</span>
+            {/* <span>Realtime sync across all devices</span> */}
           </div>
 
           <Button
